@@ -1,0 +1,16 @@
+{
+  "name": "cividis",
+  "group": "感知均匀",
+  "diverging": false,
+  "colors": [
+    "#00204D",
+    "#05366E",
+    "#404D6B",
+    "#60646F",
+    "#7C7B78",
+    "#9B9477",
+    "#BCAF6F",
+    "#E0CB5D",
+    "#FFEA46"
+  ]
+}

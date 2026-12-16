@@ -1,0 +1,16 @@
+{
+  "name": "CET-D3",
+  "group": "发散",
+  "diverging": true,
+  "colors": [
+    "#39970E",
+    "#6DAD4F",
+    "#9BC384",
+    "#C5DAB9",
+    "#EDEAE6",
+    "#F9C8C1",
+    "#FAA095",
+    "#F6776B",
+    "#ED4744"
+  ]
+}

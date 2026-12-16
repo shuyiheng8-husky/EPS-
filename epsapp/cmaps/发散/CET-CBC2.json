@@ -1,0 +1,16 @@
+{
+  "name": "CET-CBC2",
+  "group": "发散",
+  "diverging": true,
+  "colors": [
+    "#EEEDEC",
+    "#CEBA7E",
+    "#A38B02",
+    "#CCB879",
+    "#EBEAEA",
+    "#A1B9F7",
+    "#368CF8",
+    "#A3BBF7",
+    "#EDEDEE"
+  ]
+}

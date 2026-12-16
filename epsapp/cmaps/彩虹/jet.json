@@ -1,0 +1,14 @@
+{
+  "name": "jet",
+  "group": "彩虹",
+  "diverging": false,
+  "colors": [
+    "#00007F",
+    "#0000FF",
+    "#00FFFF",
+    "#00FF00",
+    "#FFFF00",
+    "#FF0000",
+    "#7F0000"
+  ]
+}

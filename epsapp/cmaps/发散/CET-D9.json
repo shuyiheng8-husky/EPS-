@@ -1,0 +1,16 @@
+{
+  "name": "CET-D9",
+  "group": "发散",
+  "diverging": true,
+  "colors": [
+    "#2480FE",
+    "#789BFE",
+    "#A9B9FD",
+    "#D2D8FC",
+    "#F8F6F7",
+    "#FECFC4",
+    "#FBA793",
+    "#F37D63",
+    "#E65037"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "CET-R4",
+  "group": "彩虹",
+  "diverging": false,
+  "colors": [
+    "#04016C",
+    "#0B17C0",
+    "#1C4FEB",
+    "#2F9A52",
+    "#88C105",
+    "#E8DF02",
+    "#FCAB13",
+    "#FE5A0F",
+    "#D7050D"
+  ]
+}

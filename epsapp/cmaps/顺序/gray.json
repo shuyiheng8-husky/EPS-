@@ -1,0 +1,9 @@
+{
+  "name": "gray",
+  "group": "顺序",
+  "diverging": false,
+  "colors": [
+    "#000000",
+    "#FFFFFF"
+  ]
+}

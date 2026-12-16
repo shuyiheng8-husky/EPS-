@@ -1,0 +1,16 @@
+{
+  "name": "PAL-relaxed",
+  "group": "感知均匀",
+  "diverging": false,
+  "colors": [
+    "#F97F10",
+    "#DAB900",
+    "#73A80A",
+    "#0B934E",
+    "#0769A7",
+    "#5545D6",
+    "#B01B9E",
+    "#DD3020",
+    "#F97F10"
+  ]
+}

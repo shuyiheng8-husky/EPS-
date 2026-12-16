@@ -1,0 +1,12 @@
+{
+  "name": "seismic",
+  "group": "发散",
+  "diverging": true,
+  "colors": [
+    "#00004C",
+    "#0000FF",
+    "#FFFFFF",
+    "#FF0000",
+    "#4C0000"
+  ]
+}

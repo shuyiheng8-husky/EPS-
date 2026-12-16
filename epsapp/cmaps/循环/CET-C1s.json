@@ -1,0 +1,16 @@
+{
+  "name": "CET-C1s",
+  "group": "循环",
+  "diverging": false,
+  "colors": [
+    "#3E3EF0",
+    "#956AFA",
+    "#F885F8",
+    "#EA4489",
+    "#B61A17",
+    "#CB6805",
+    "#D0AA24",
+    "#5D8B91",
+    "#3C40EE"
+  ]
+}

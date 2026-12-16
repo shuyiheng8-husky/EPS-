@@ -1,0 +1,16 @@
+{
+  "name": "PAL-relaxed_bright",
+  "group": "其他",
+  "diverging": false,
+  "colors": [
+    "#FF9D47",
+    "#EEDE00",
+    "#8DCB0E",
+    "#12B568",
+    "#0F8CDA",
+    "#725DFF",
+    "#D234BD",
+    "#FB4E3A",
+    "#FF9D47"
+  ]
+}

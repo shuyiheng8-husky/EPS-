@@ -1,0 +1,16 @@
+{
+  "name": "CET-L7",
+  "group": "顺序",
+  "diverging": false,
+  "colors": [
+    "#00024B",
+    "#05068F",
+    "#150FD3",
+    "#641CFA",
+    "#BA1DFE",
+    "#EF41FE",
+    "#FE83FD",
+    "#FEBAFE",
+    "#FEEBFE"
+  ]
+}

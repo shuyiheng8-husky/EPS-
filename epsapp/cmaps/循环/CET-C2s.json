@@ -1,0 +1,16 @@
+{
+  "name": "CET-C2s",
+  "group": "循环",
+  "diverging": false,
+  "colors": [
+    "#2E22EA",
+    "#9138FA",
+    "#EE54F2",
+    "#FBAEA2",
+    "#F2ED37",
+    "#98D410",
+    "#32AD25",
+    "#3E7397",
+    "#2C24E9"
+  ]
+}

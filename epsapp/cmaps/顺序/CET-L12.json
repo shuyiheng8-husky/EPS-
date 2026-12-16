@@ -1,0 +1,16 @@
+{
+  "name": "CET-L12",
+  "group": "顺序",
+  "diverging": false,
+  "colors": [
+    "#F0F1F0",
+    "#D8E1EE",
+    "#C0D2EB",
+    "#A8C4E6",
+    "#93B5DC",
+    "#81A6CF",
+    "#7097C1",
+    "#5989B8",
+    "#3B7BB2"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "CET-CBTC1",
+  "group": "循环",
+  "diverging": false,
+  "colors": [
+    "#26BBD7",
+    "#A2DCEB",
+    "#F8F8F8",
+    "#FAC7BF",
+    "#EA9489",
+    "#A67972",
+    "#636464",
+    "#538D9A",
+    "#23BAD6"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "CET-I2",
+  "group": "彩虹",
+  "diverging": false,
+  "colors": [
+    "#70D1FF",
+    "#72D4E9",
+    "#78D6CE",
+    "#84D7B1",
+    "#9BD594",
+    "#BBCF81",
+    "#D8C677",
+    "#F3BC77",
+    "#FFB282"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "CET-D13",
+  "group": "发散",
+  "diverging": true,
+  "colors": [
+    "#112D68",
+    "#2D57AB",
+    "#338CE4",
+    "#76C2FB",
+    "#DFEBED",
+    "#6BCCAF",
+    "#249C5F",
+    "#156921",
+    "#003A02"
+  ]
+}

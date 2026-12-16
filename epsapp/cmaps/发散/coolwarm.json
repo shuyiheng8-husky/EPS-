@@ -1,0 +1,12 @@
+{
+  "name": "coolwarm",
+  "group": "发散",
+  "diverging": true,
+  "colors": [
+    "#3B4CC0",
+    "#7396D5",
+    "#F7F7F7",
+    "#E88B80",
+    "#B40426"
+  ]
+}
