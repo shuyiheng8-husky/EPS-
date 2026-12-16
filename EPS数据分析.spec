@@ -1,5 +1,40 @@
 # -*- mode: python ; coding: utf-8 -*-
+import importlib.util
+import os
+
 from PyInstaller.utils.hooks import collect_submodules, copy_metadata, collect_data_files
+from PyInstaller.utils.hooks import qt as _qt_hooks
+
+
+# PyQt5 的 QLibraryInfo 在部分中文 Windows 路径下会返回字面量 "??"。
+# PyInstaller 默认因此找不到 Qt 插件；根据真实包路径修正其延迟加载的位置信息。
+def _patch_qt5_unicode_paths():
+    original = _qt_hooks.QtLibraryInfo._load_qt_info
+
+    def load_qt_info(self):
+        original(self)
+        if self.namespace != 'PyQt5' or not self.version:
+            return
+        prefix = self.package_location / 'Qt5'
+        replacements = {
+            'PrefixPath': prefix,
+            'BinariesPath': prefix / 'bin',
+            'LibrariesPath': prefix / 'lib',
+            'PluginsPath': prefix / 'plugins',
+            'TranslationsPath': prefix / 'translations',
+            'Qml2ImportsPath': prefix / 'qml',
+            'DataPath': prefix,
+        }
+        for key, path in replacements.items():
+            if key in self.location and not os.path.isdir(self.location[key]):
+                self.location[key] = path
+        self.qt_inside_package = True
+        self.qt_lib_dir = prefix / 'bin'
+
+    _qt_hooks.QtLibraryInfo._load_qt_info = load_qt_info
+
+
+_patch_qt5_unicode_paths()
 
 datas = [('epsapp/cmaps', 'cmaps'), ('epsapp/assets/app_icon.png', 'assets'), ('epsapp/assets/app_icon.ico', 'assets'), ('epsapp/assets/geohub.png', 'assets'), ('epsapp/assets/EPS系列说明书.pdf', 'assets')]
 binaries = [('epsapp/native/eps_native.dll', 'native')]
@@ -23,11 +58,38 @@ datas += tmp_ret
 hiddenimports += collect_submodules(
     'pyqtgraph', filter=lambda name: not any(p in name.split('.') for p in ('tests', 'examples'))
 )
-# PyInstaller statically sees scipy.signal but intentionally keeps the plotting app
-# free from optional scientific research algorithms and optimizer stacks.
+# 保留 SciPy 各子模块之间的运行库依赖。scipy.signal/linalg 会按需加载
+# sparse、special 等模块，不能只按顶层源码的 import 手工裁掉这些子模块。
 hiddenimports += collect_submodules(
     'scipy.signal', filter=lambda name: '.tests' not in name and not name.endswith('.setup')
 )
+
+# 机器学习是可选项。安装了 SeisBench 与 Torch 的构建环境会生成完整 ML 版本；
+# 未安装时仍能构建不含 ML 的轻量版本，STA/LTA 与其他分析不受影响。
+INCLUDE_ML = (importlib.util.find_spec('seisbench') is not None
+              and importlib.util.find_spec('torch') is not None)
+if INCLUDE_ML:
+    hiddenimports += collect_submodules(
+        'seisbench', filter=lambda name: not any(p in name.split('.') for p in ('tests', 'test'))
+    )
+    datas += collect_data_files('seisbench', excludes=['**/tests/**', '**/test/**'])
+    datas += copy_metadata('seisbench')
+    datas += copy_metadata('torch')
+
+excludes = ['matplotlib', 'torchaudio', 'torchvision', 'cv2', 'sklearn',
+            'scipy.datasets', 'scipy.tests',
+            'obspy.clients', 'obspy.imaging', 'obspy.realtime', 'obspy.scripts',
+            'obspy.taup', 'obspy.io.ah', 'obspy.io.arclink', 'obspy.io.cmtsolution',
+            'obspy.io.cnv', 'obspy.io.css', 'obspy.io.csv', 'obspy.io.cybershake',
+            'obspy.io.dmx', 'obspy.io.focmec', 'obspy.io.gcf', 'obspy.io.gse2',
+            'obspy.io.hypodd', 'obspy.io.iaspei', 'obspy.io.kml', 'obspy.io.nied',
+            'obspy.io.nlloc', 'obspy.io.ndk', 'obspy.io.pdas', 'obspy.io.pde',
+            'obspy.io.quakeml', 'obspy.io.reftek', 'obspy.io.rg16', 'obspy.io.segy',
+            'obspy.io.seisan', 'obspy.io.seiscomp', 'obspy.io.sh', 'obspy.io.shapefile',
+            'obspy.io.stationtxt', 'obspy.io.win', 'obspy.io.wav', 'obspy.io.xseed',
+            'obspy.io.y', 'obspy.io.zmap']
+if not INCLUDE_ML:
+    excludes += ['seisbench', 'torch']
 
 
 a = Analysis(
@@ -39,21 +101,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['matplotlib', 'torch', 'torchaudio', 'torchvision', 'cv2', 'sklearn',
-              'scipy.cluster', 'scipy.datasets', 'scipy.differentiate', 'scipy.fftpack',
-              'scipy.integrate', 'scipy.interpolate', 'scipy.io.arff', 'scipy.io.matlab',
-              'scipy.ndimage', 'scipy.odr', 'scipy.optimize', 'scipy.signal._upfirdn_apply',
-              'scipy.spatial', 'scipy.special', 'scipy.sparse', 'scipy.stats', 'scipy.tests',
-              'obspy.clients', 'obspy.imaging', 'obspy.realtime', 'obspy.scripts',
-              'obspy.taup', 'obspy.io.ah', 'obspy.io.arclink', 'obspy.io.cmtsolution',
-              'obspy.io.cnv', 'obspy.io.css', 'obspy.io.csv', 'obspy.io.cybershake',
-              'obspy.io.dmx', 'obspy.io.focmec', 'obspy.io.gcf', 'obspy.io.gse2',
-              'obspy.io.hypodd', 'obspy.io.iaspei', 'obspy.io.kml', 'obspy.io.nied',
-              'obspy.io.nlloc', 'obspy.io.ndk', 'obspy.io.pdas', 'obspy.io.pde',
-              'obspy.io.quakeml', 'obspy.io.reftek', 'obspy.io.rg16', 'obspy.io.segy',
-              'obspy.io.seisan', 'obspy.io.seiscomp', 'obspy.io.sh', 'obspy.io.shapefile',
-              'obspy.io.stationtxt', 'obspy.io.win', 'obspy.io.wav', 'obspy.io.xseed',
-              'obspy.io.y', 'obspy.io.zmap'],
+    excludes=excludes,
     noarchive=False,
     optimize=0,
 )

@@ -6,6 +6,7 @@ import sys
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import core
+from .datatab import DataProcessTab
 from .instrument import InstrumentPage
 from .sidebar import Sidebar
 from .tabs import EventTab, HVTab, ReportTab, SpecgramTab, SpectrumTab, StationTab, WaveTab
@@ -63,6 +64,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ds = None
         self.proc = None
         self.q = None
+        self._retained_ds = []
+        self._event_results = {}
 
         central = QtWidgets.QWidget()
         central.setObjectName("central")
@@ -84,12 +87,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tab_spec = SpectrumTab()
         self.tab_gram = SpecgramTab()
         self.tab_evt = EventTab()
+        self.tab_data = DataProcessTab()
         self.tab_hv = HVTab()
         self.tab_rep = ReportTab()
         self.tab_sta = StationTab()
         self.tab_research = ResearchTab()
         for name, w in (("波形", self.tab_wave), ("频谱", self.tab_spec), ("时频谱", self.tab_gram),
-                        ("事件检测", self.tab_evt), ("H/V 谱比", self.tab_hv), ("分析报告", self.tab_rep),
+                        ("事件检测", self.tab_evt), ("数据处理", self.tab_data), ("H/V 谱比", self.tab_hv), ("分析报告", self.tab_rep),
                         ("台站", self.tab_sta), ("科研", self.tab_research)):
             self.tabs.addTab(w, name)
         h.addWidget(self.tabs, 1)
@@ -129,6 +133,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tab_sta.picked.connect(self._select_station)
         self.instrument.back.connect(self.leave_instrument)
         self.tab_evt.jump.connect(self._jump)
+        self.tab_evt.result_ready.connect(self._event_ready)
+        self.tab_data.response_selected.connect(self._response_selected)
+        self.tab_data.derived_dataset.connect(self._use_derived_dataset)
+        self.tab_data.quality_ready.connect(self.tab_wave.set_quality)
+        self.tab_data.records_provider = lambda: list(self._event_results.values())
+        self.tab_data.current_result_provider = lambda: self.tab_evt.result
         self.tab_research.jump.connect(self._jump)
         self.tab_wave.picked.connect(self.tab_research.phase.add_click)
         self.tab_wave.pick_moved.connect(self.tab_research.phase.move_click)
@@ -174,9 +184,13 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction("退出", self.close, "Ctrl+Q")
         data = self.menuBar().addMenu("数据")
         data.addAction("台站与任务", self.show_stations)
-        data.addAction("数据质量控制", lambda: self._show_research("质控"))
+        data.addAction("数据处理工作台", lambda: self.show_data(0))
+        data.addAction("异常与质量控制", lambda: self.show_data(1))
+        data.addAction("批处理与可复现模板", lambda: self.show_data(3))
         sig = self.menuBar().addMenu("信号处理")
-        sig.addAction("仪器响应与预处理", lambda: self._show_research("预处理"))
+        sig.addAction("仪器响应与时钟", lambda: self.show_data(0))
+        sig.addAction("坐标旋转与分量诊断", lambda: self.show_data(2))
+        sig.addAction("传统预处理", lambda: self._show_research("预处理"))
         sig.addAction("三分量偏振", lambda: self._show_research("其他算法"))
         seis = self.menuBar().addMenu("地震分析")
         seis.addAction("震相拾取", lambda: self._show_research("震相"))
@@ -196,6 +210,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack_wrap.setCurrentWidget(self.tabs)
         self.tabs.setCurrentWidget(self.tab_sta)
 
+    def show_data(self, page=0):
+        self.stack_wrap.setCurrentWidget(self.tabs)
+        self.tabs.setCurrentWidget(self.tab_data)
+        self.tab_data.pages.setCurrentIndex(page)
+
     def _show_research(self, name):
         self.stack_wrap.setCurrentWidget(self.tabs)
         self.tabs.setCurrentWidget(self.tab_research)
@@ -211,6 +230,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.instrument.shutdown()
         from . import longrec
         longrec.close_dataset(self.ds)
+        for old in self._retained_ds:
+            if old is not self.ds:
+                longrec.close_dataset(old)
+        self._retained_ds = []
         self.ds = None
         super().closeEvent(event)
 
@@ -263,6 +286,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         old = self.ds
         self.ds = ds
+        retained, self._retained_ds = self._retained_ds, []
+        for previous in retained:
+            if previous is not old and previous is not ds:
+                longrec.close_dataset(previous)
         if old is not None and old is not ds and old not in (getattr(ds, "stations", None) or []):
             if getattr(self, "_held", None) is old:
                 self._close_later = old
@@ -387,6 +414,43 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tab_rep.refresh(self.ds, self.q, self._summary())
 
     # ------------------------------------------------------------------
+    def _response_selected(self, path):
+        from . import dataproc
+        source = None
+        if path:
+            try:
+                source = dataproc.load_response(path)
+            except Exception as exc:
+                QtWidgets.QMessageBox.warning(self, "仪器响应", str(exc))
+                return
+        self.side.response_path = path or ""
+        self.tab_data.set_response_path(path)
+        # PPSD 必须拿到完整 Inventory；SAC PZ 不能冒充 StationXML 元数据。
+        inventory = path if source is not None and source.kind == "inventory" else ""
+        self.tab_research.ppsd.set_inventory_path(inventory)
+        if source is not None and source.kind == "paz":
+            self.tab_research.ppsd.note.setText("当前选择的是 SAC PZ：已用于主处理，但不能作为 PPSD 的完整 StationXML 元数据。")
+        self.status.showMessage("外部响应已更新，正在重新处理；不会再重复除说明书灵敏度。" if path else "已恢复使用说明书仪器响应。")
+        self.apply()
+
+    def _use_derived_dataset(self, ds):
+        """时间／异常修正只替换当前工作副本，保留共享原始数据直到关闭或换文件。"""
+        if self.ds is None or ds is self.ds:
+            return
+        self._retained_ds.append(self.ds)
+        self.ds = ds
+        self._req = getattr(self, "_req", 0) + 1
+        TimeAxis.t0 = float(ds.start.timestamp)
+        TimeAxis.refresh_all()
+        self._clear_task_results()
+        self.tab_wave.set_quality([])
+        self.status.showMessage(getattr(ds, "processing_note", "已应用人工时间偏移副本；原始文件未修改。"))
+        self.apply()
+
+    def _event_key(self, ds=None):
+        ds = ds or self.ds
+        return f"{ds.network}.{ds.station}.{ds.location}.{ds.sps:g}"
+
     def apply(self):
         if not self.ds:
             return
@@ -430,9 +494,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tab_spec.set_data(self.ds, params)
         self.tab_gram.set_data(self.ds, params, self.proc)
         self.tab_evt.set_data(self.ds, params)
+        saved = self._event_results.get(self._event_key())
+        if saved and saved.get("start") == str(self.ds.start) and tuple(saved.get("focus") or ()) == core.focus_range(self.ds):
+            self.tab_evt._done(saved["result"])
         self.tab_hv.set_data(self.ds, params)
+        self.tab_data.set_data(self.ds, params)
         self.tab_research.set_data(self.ds, params)
         self.tab_rep.refresh(self.ds, self.q, self._summary())
+        self.status.showMessage(
+            f"处理完成 · {self.ds.network}.{self.ds.station} · {core.UNITS[params.unit][0]}")
         if self.ds.errors:
             self.status.showMessage(self.status.currentMessage() + "   ⚠ " + "；".join(self.ds.errors))
 
@@ -455,6 +525,17 @@ class MainWindow(QtWidgets.QMainWindow):
     def _jump(self, t):
         self.tabs.setCurrentWidget(self.tab_wave)
         self.tab_wave.plots[0].setXRange(t - 30, t + 30, padding=0)
+
+    def _event_ready(self, result):
+        if not (self.ds and self.proc):
+            return
+        self._event_results[self._event_key()] = {
+            "station": self._event_key(), "start": str(self.ds.start),
+            "focus": tuple(core.focus_range(self.ds)), "result": result,
+        }
+        unit = self.params.unit if self.params is not None else "vel"
+        self.tab_wave.refresh(self.ds, self.proc, result, unit)
+        self.tab_rep.refresh(self.ds, self.q, self._summary())
 
     def _busy(self, on, msg=""):
         self.progress.setVisible(on)
@@ -530,11 +611,27 @@ class MainWindow(QtWidgets.QMainWindow):
                 for f0, a, s in zip(r["freqs"], r["A"], r["sA"]):
                     w.writerow([f0, a, s])
             if self.tab_evt.result:
+                result = self.tab_evt.result
                 w.writerow([])
-                w.writerow(["事件开始(s)", "结束(s)", "时长", "分量", "峰值", "水平峰值", "零交叉Hz", "频谱主频Hz", "比值"])
-                for e in self.tab_evt.result["events"]:
-                    w.writerow([e["on"], e["off"], e["duration"], e.get("component"), e["peak"], e["peak_h"],
-                                e["fdom"], e.get("fdom_fft"), e["ratio"]])
+                if result.get("kind") == "ml":
+                    w.writerow(["模型", result.get("model"), "预训练权重", result.get("weights")])
+                    w.writerow(["事件开始(s)", "结束(s)", "时长(s)", "检测置信度", "审核状态", "原开始(s)", "原结束(s)"])
+                    for e in result["events"]:
+                        w.writerow([e["on"], e["off"], e["duration"], e.get("confidence"),
+                                    e.get("status", "candidate"), e.get("original_on", e["on"]),
+                                    e.get("original_off", e["off"])])
+                    w.writerow([])
+                    w.writerow(["震相", "到时(s)", "拾取置信度", "模型", "权重", "审核状态", "原到时(s)", "人工修改"])
+                    for pick in result.get("picks", []):
+                        w.writerow([pick["phase"], pick["time"], pick.get("confidence"),
+                                    pick.get("method"), pick.get("weights"), pick.get("status", "candidate"),
+                                    pick.get("original_time", pick["time"]), bool(pick.get("review_edited"))])
+                else:
+                    w.writerow(["事件开始(s)", "结束(s)", "时长", "分量", "峰值", "水平峰值", "零交叉Hz", "频谱主频Hz", "比值", "审核状态", "原开始(s)", "原结束(s)"])
+                    for e in result["events"]:
+                        w.writerow([e["on"], e["off"], e["duration"], e.get("component"), e["peak"], e["peak_h"],
+                                    e["fdom"], e.get("fdom_fft"), e["ratio"], e.get("status", "candidate"),
+                                    e.get("original_on", e["on"]), e.get("original_off", e["off"])])
         self.status.showMessage(f"已保存 {p}")
 
     def export_report(self):
@@ -605,39 +702,40 @@ HELP = """\
 1. 打开数据：点击左上角按钮，或把文件 / 整个文件夹拖进窗口。
    支持 MiniSEED、MSD、SAC。同目录的 .LOG 和 DATAFILE.LST 会自动识别。
 
-2. 左侧调节：物理量（速度 / 位移 / 加速度 / 原始计数）、仪器型号与灵敏度、
-   滤波器（类型、频带、阶数、零相位）、时间轴（北京时间 / UTC / 相对秒）。
-   改完点“应用并刷新波形”。
+2. 左侧调节：物理量、仪器型号与灵敏度、滤波器和时间轴。改完点“应用并刷新波形”。
 
-3. 波形页：滚轮缩放，拖拽平移，右下角可框选。勾选框控制分量显示。
+3. 数据处理 → 响应与时钟：支持 StationXML、RESP/SEED 和 SAC PZ。
+   外部响应严格匹配台站、通道与响应时段，应用后不再重复除说明书灵敏度。
+   GPS/Clk_Err 仅作诊断；钟漂单位必须明确，人工时间偏移只生成副本。
+
+4. 数据处理 → 异常与质量：扫描缺口、恒值、尖峰、超量程和阶跃候选。
+   质量区段与事件标记分层显示。只修复选中的短尖峰，原始 NaN 不补零；
+   阶跃、陷波和时间修正均不覆盖原文件。
+
+5. 数据处理 → 坐标与分量：输入有来源的反方位角后做 N/E→R/T，可导出 R/T SAC。
+   相关和 RMS 比只作提示，不自动改极性。
+
+6. 数据处理 → 批处理模板：添加输入和输出目录，保存/载入 JSON 模板。
+   输出质量、异常、来源摘要和连续段 SAC；支持失败继续与断点跳过。
+
+7. 波形页：滚轮缩放，拖拽平移，右下角可框选。勾选框控制分量、事件和质量标记。
    十字光标处显示三分量读数。
 
-4. 频谱页：加速度功率谱密度，可叠加全球噪声模型 NLNM/NHNM，
-   勾选“仅分析波形选区”可只看某一段。
+8. 频谱页：加速度功率谱密度，可叠加 NLNM/NHNM；可只分析波形选区。
+   H/V 页使用 Nakamura 法、Konno-Ohmachi 平滑和 SESAME(2004) 判据。
 
-5. 事件检测：STA/LTA 自动找瞬态事件，双击表格行跳回波形定位。
+9. 事件检测：STA/LTA 或 SeisBench EQTransformer/PhaseNet。
+   双击结果跳回波形。接受、拒绝、删除和修改到时都会同步报告；
+   保存复核 JSON 保留原到时和审核历史。
 
-6. H/V 谱比：Nakamura 法 + Konno-Ohmachi 平滑，自动剔除瞬态窗口，
-   按 SESAME(2004) 给出可靠性与清晰度判据，并估算覆盖层厚度。
+10. 数据处理 → 关联与评估：各台站最近结果按绝对时间关联；时间相符不等于定位。
+    人工参考 CSV 必须含 phase,time（相对记录起点秒），可计算 TP/FP/FN、
+    精确率、召回率、F1、残差和阈值扫描。合成测试不等于本地模型精度。
 
-7. 导出：SAC、当前图片 PNG、结果 CSV、HTML 报告。
+11. 导出：SAC、当前图片 PNG、结果 CSV、HTML 报告，以及异常、复核、关联、评估文件。
 
-8. 图窗：波形的三个分量、频谱的两张图、时频谱，以及 H/V 里的每张图、
-   结果卡片和判据表，都可以拖动标题栏拖成独立窗口。
-   拖出去之后点窗口上的“放回”，就会回到页面里并重新均分。
-   打开数据和每次计算结束后，图会按当前窗口自动缩到能看清的范围。
-   之后只有自己拖拽、滚轮，或点“最优 / 放大 / 缩小”才会改视图。
-   “全屏”再点一次还原；拖出去之后再点全屏，会铺满整个屏幕。
-   “窗口”菜单里可以改名、换图标。
-
-9. 色标：点“色标库”。左边是颜色组，右边是该组的色标文件，点一条即可使用。
-   也可以点选组里的颜色，或用整组颜色生成一条色标。支持导入 JSON / CPT，
-   以及把当前色标保存到“自定义”。还能反转、锁定范围、拖色条手柄、编辑渐变。
-
-10. 仪器：左侧“仪器读取 / 写入”，或菜单“仪器”。
-    内存卡上的 syscfg.lst、MEMO.lst、TIMCTRL.LST 可以读出来再写回去，重启后生效。
-    串口和蓝牙都是 COM 口。打开端口后可以搜索、连接，并在下面看到仪器回传的状态。
-    说明书在“帮助 → 仪器说明书”。
+12. 图窗与色标：图可拖成独立窗口或全屏；色标库支持 JSON/CPT、自定义和锁定范围。
+    仪器页通过 COM 口读写配置。说明书在“帮助 → 仪器说明书”。
 """
 
 

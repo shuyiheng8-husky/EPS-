@@ -134,6 +134,12 @@ def parse_log(path):
                 info.lon = _dm_to_deg(m.group(3), m.group(4))
         elif ln.startswith("#"):
             st = {}
+            stamp = re.match(r"#\s*(\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)", ln)
+            if stamp:
+                st["time"] = stamp.group(1)
+            gps = re.search(r"(?:GPS(?:_STATUS|_STATE)?|LOCK)\s*[=:]\s*([A-Za-z]+|\d+)", ln, re.I)
+            if gps:
+                st["gps"] = gps.group(1)
             for key, pat, scale in [
                 ("battery", r"BAT_V=([-\d.]+)", 1.0),
                 ("temp", r"T=([-\d.]+)", 0.1),
@@ -550,6 +556,8 @@ class ProcParams:
     fmax: float = 30.0
     order: int = 4
     zerophase: bool = True
+    # 外部 StationXML／RESP／SAC PZ。非空时不再使用说明书灵敏度。
+    response_path: str = ""
 
 
 def get_instrument(params):
@@ -645,7 +653,7 @@ def clear_physical_cache():
         _PHYS_CACHE.clear()
 
 
-def _to_physical_finite(x, sps, params, unit):
+def _to_physical_finite(x, sps, params, unit, ds=None, comp=None, start=None):
     """一段已经确认连续、有限的记录。去趋势和去响应都不跨出这段。"""
     work = np.array(x, dtype=float, copy=True)
     if work.size == 0:
@@ -657,21 +665,31 @@ def _to_physical_finite(x, sps, params, unit):
     else:
         work = work - np.mean(work)
     if unit != "counts":
-        work = remove_response(work, sps, get_instrument(params), unit)
+        response_path = getattr(params, "response_path", "")
+        if response_path:
+            if ds is None or comp not in COMPONENTS or start is None:
+                raise ValueError("外部响应校正必须提供当前台站、分量和绝对起始时间。")
+            from .dataproc import correct_response, load_response
+            work = correct_response(work, sps, start, ds, comp, load_response(response_path), unit=unit)
+        else:
+            work = remove_response(work, sps, get_instrument(params), unit)
     return work
 
 
-def to_physical(x, sps, params, unit=None):
-    """counts -> SI（不滤波，只去均值/趋势 + 去响应）。缺口两侧分开处理，缺测保持 NaN。"""
+def to_physical(x, sps, params, unit=None, ds=None, comp=None, start=None):
+    """counts -> SI。外部响应需要 ds、comp 和绝对 start；缺口保持 NaN。"""
     unit = unit or params.unit
     x = np.asarray(x, dtype=float)
     if x.size == 0 or not np.isfinite(x).any():
         return np.full(x.shape, np.nan, dtype=float)
+    if start is None and ds is not None:
+        start = ds.start
     if np.isfinite(x).all():
-        return _to_physical_finite(x, sps, params, unit)
+        return _to_physical_finite(x, sps, params, unit, ds, comp, start)
     out = np.full(x.shape, np.nan, dtype=float)
     for a, b in _finite_runs(x):
-        out[a:b] = _to_physical_finite(x[a:b], sps, params, unit)
+        part_start = None if start is None else start + a / float(sps)
+        out[a:b] = _to_physical_finite(x[a:b], sps, params, unit, ds, comp, part_start)
     return out
 
 
@@ -707,7 +725,7 @@ def process(ds, params):
         raw = ds.data.get(c)
         if raw is None:
             return np.full(int(ds.npts), np.nan, dtype=float)
-        y = _filter_trace(to_physical(raw, ds.sps, params), ds.sps, params)
+        y = _filter_trace(to_physical(raw, ds.sps, params, ds=ds, comp=c), ds.sps, params)
         return np.asarray(y, dtype=float) * scale
 
     return _map_components(one)
@@ -750,7 +768,7 @@ def quality_stats(ds, params):
         if not np.isfinite(raw).all():
             return _quality_with_holes(ds, params, c)
         clip = int(clip_mask(raw).sum())
-        vel = to_physical(raw, ds.sps, params, unit="vel")
+        vel = to_physical(raw, ds.sps, params, unit="vel", ds=ds, comp=c)
         vel = apply_filter(vel, ds.sps, "bandpass", 0.5, min(40, ds.sps * 0.45))
         absv = np.abs(vel)
         return dict(
@@ -778,7 +796,8 @@ def _quality_with_holes(ds, params, comp):
         if b - a < 8:
             continue
         try:
-            vel = to_physical(raw[a:b], ds.sps, params, unit="vel")
+            vel = to_physical(raw[a:b], ds.sps, params, unit="vel", ds=ds, comp=comp,
+                              start=ds.start + a / float(ds.sps))
             vel = apply_filter(vel, ds.sps, "bandpass", 0.5, min(40, ds.sps * 0.45))
         except ValueError:
             continue
@@ -797,7 +816,8 @@ def _quality_with_holes(ds, params, comp):
         if b - a < 8:
             continue
         try:
-            piece = to_physical(raw[a:b], ds.sps, params, unit="vel")
+            piece = to_physical(raw[a:b], ds.sps, params, unit="vel", ds=ds, comp=comp,
+                                start=ds.start + a / float(ds.sps))
             piece = apply_filter(piece, ds.sps, "bandpass", 0.5, min(40, ds.sps * 0.45))
         except ValueError:
             continue
@@ -843,8 +863,8 @@ def psd_welch(x, sps, seg_seconds=60.0):
     return f, p
 
 
-def _psd_over_runs(raw, sps, params, seg_seconds):
-    """Welch 只做在连续实测段上，不跨未采集间隔。"""
+def _psd_over_runs(raw, sps, params, seg_seconds, ds=None, comp=None, start=None):
+    """Welch 只做在连续实测段上，不跨未采集间隔；每段保留自己的响应时间。"""
     nper = int(min(len(raw), max(64, seg_seconds * sps)))
     acc = None
     freq = None
@@ -857,7 +877,8 @@ def _psd_over_runs(raw, sps, params, seg_seconds):
         if params.unit == "counts":
             f, p = psd_welch(signal.detrend(seg), sps, seg_seconds)
         else:
-            v = to_physical(seg, sps, params, unit="vel")
+            v = to_physical(seg, sps, params, unit="vel", ds=ds, comp=comp,
+                            start=None if start is None else start + a / float(sps))
             f, p = psd_welch(v, sps, seg_seconds)
         segs = 1 + max(0, (len(seg) - nper) // hop)
         if acc is None:
@@ -895,12 +916,14 @@ def compute_spectra(ds, params, i0=0, i1=None, seg_seconds=60.0):
     def one(c):
         raw = ds.data[c][i0:i1]
         if not np.isfinite(raw).all():
-            return _psd_over_runs(raw, ds.sps, params, seg_seconds)
+            return _psd_over_runs(raw, ds.sps, params, seg_seconds, ds=ds, comp=c,
+                                  start=ds.start + i0 / float(ds.sps))
         if params.unit == "counts":
             x = signal.detrend(raw)
             f, p = psd_welch(x, ds.sps, seg_seconds)
             return dict(f=f, psd=p, db=10 * np.log10(np.maximum(p, 1e-30)), unit="counts²/Hz")
-        v = to_physical(raw, ds.sps, params, unit="vel")
+        v = to_physical(raw, ds.sps, params, unit="vel", ds=ds, comp=c,
+                        start=ds.start + i0 / float(ds.sps))
         f, p = psd_welch(v, ds.sps, seg_seconds)
         acc = p * (2 * np.pi * f) ** 2
         return dict(f=f, psd=p, db=10 * np.log10(np.maximum(acc, 1e-30)),
@@ -1059,7 +1082,8 @@ def detect_events(ds, params, fmin=1.0, fmax=20.0, sta=1.0, lta=30.0, thr_on=3.5
         raw = np.asarray(ds.data[c], dtype=float)
         if raw.size == 0 or not np.isfinite(raw).any():
             return np.full(raw.shape if raw.ndim else (n,), np.nan, dtype=float)
-        return apply_filter(to_physical(raw, sps, params, unit=unit), sps, "bandpass", fmin, fmax)
+        return apply_filter(to_physical(raw, sps, params, unit=unit, ds=ds, comp=c,
+                                       start=ds.start), sps, "bandpass", fmin, fmax)
 
     if not np.isfinite(ds.data[comp]).all():
         return _events_with_holes(ds, params, fmin, fmax, sta, lta, thr_on, thr_off, min_dur, comp)
@@ -1114,7 +1138,8 @@ def _events_with_holes(ds, params, fmin, fmax, sta, lta, thr_on, thr_off, min_du
     for a, b in _finite_runs(ds.data[comp]):
         if b - a <= nlta + 8:
             continue
-        v = apply_filter(to_physical(ds.data[comp][a:b], sps, params, unit=unit), sps, "bandpass", fmin, fmax)
+        v = apply_filter(to_physical(ds.data[comp][a:b], sps, params, unit=unit, ds=ds, comp=comp,
+                                    start=ds.start + a / float(sps)), sps, "bandpass", fmin, fmax)
         filtered[a:b] = v * scale
         ratio = recursive_sta_lta(v, nsta, nlta)
         shown = np.array(ratio, dtype=float, copy=True)
@@ -1132,8 +1157,11 @@ def _events_with_holes(ds, params, fmin, fmax, sta, lta, thr_on, thr_off, min_du
             esl = np.asarray(ds.data["E"][a + on:a + off + 1])
             peak_h = None
             if nsl.size and esl.size and np.isfinite(nsl).all() and np.isfinite(esl).all():
-                vn = apply_filter(to_physical(nsl, sps, params, unit=unit), sps, "bandpass", fmin, fmax)
-                ve = apply_filter(to_physical(esl, sps, params, unit=unit), sps, "bandpass", fmin, fmax)
+                event_start = ds.start + (a + on) / float(sps)
+                vn = apply_filter(to_physical(nsl, sps, params, unit=unit, ds=ds, comp="N",
+                                             start=event_start), sps, "bandpass", fmin, fmax)
+                ve = apply_filter(to_physical(esl, sps, params, unit=unit, ds=ds, comp="E",
+                                             start=event_start), sps, "bandpass", fmin, fmax)
                 m = min(len(vn), len(ve))
                 if m:
                     peak_h = float(np.sqrt(vn[:m] ** 2 + ve[:m] ** 2).max() * scale)
@@ -1478,6 +1506,12 @@ def summarize(ds, q, hv=None, ev=None, params=None):
     span = (f"{ds.duration / 86400:.1f} 天" if ds.duration >= 36 * 3600
             else f"{ds.duration / 60:.1f} 分钟")
     lines.append(f"台站 {ds.network}.{ds.station}，时钟跨度 {span}，采样率 {ds.sps:g} Hz。")
+    if getattr(ds, "time_correction", None):
+        lines.append(f"当前为人工整体时间偏移副本：{ds.time_correction['offset_seconds']:g} s；原始文件未修改。")
+    if getattr(ds, "processing_note", None):
+        lines.append(str(ds.processing_note))
+    if params is not None and getattr(params, "response_path", ""):
+        lines.append(f"物理量使用外部仪器响应：{params.response_path}；未重复除说明书灵敏度。")
     valid = _finite_seconds(ds.data.get("Z"), ds.sps)
     lines.append(f"Z 分量实际有效记录约 {valid / 60.0:.2f} 分钟。时钟跨度不是有效时长。")
     i0, i1 = focus_range(ds)
@@ -1550,10 +1584,24 @@ def summarize(ds, q, hv=None, ev=None, params=None):
             lines.append(hv.get("thickness_note") or "不把覆盖层厚度写成结果。")
     if ev is not None:
         n = len(ev["events"])
-        if n:
+        if ev.get("kind") == "ml":
+            model = ev.get("model", "SeisBench")
+            npick = sum(p.get("phase") == "P" for p in ev.get("picks", []))
+            ns = sum(p.get("phase") == "S" for p in ev.get("picks", []))
+            all_items = list(ev.get("events", [])) + list(ev.get("picks", []))
+            accepted = sum(item.get("status") == "accepted" for item in all_items)
+            rejected = sum(item.get("status") == "rejected" for item in all_items)
+            lines.append(
+                f"{model} 给出 {n} 个事件候选、{npick} 个 P 到时和 {ns} 个 S 到时；"
+                f"人工已接受 {accepted} 条、拒绝 {rejected} 条。"
+                "表格中的置信度是模型概率，不是波形振幅；未审核结果不是确认的天然地震。"
+            )
+        elif n:
             mx = max(ev["events"], key=lambda e: e["peak"])
             comp = mx.get("component") or "检测分量"
-            lines.append(f"STA/LTA 共检测到 {n} 个候选，最大候选位于 {fmt_time(ds.start + mx['peak_t'])}，"
+            accepted = sum(e.get("status") == "accepted" for e in ev["events"])
+            rejected = sum(e.get("status") == "rejected" for e in ev["events"])
+            lines.append(f"STA/LTA 共检测到 {n} 个候选（接受 {accepted}、拒绝 {rejected}），最大候选位于 {fmt_time(ds.start + mx['peak_t'])}，"
                          f"{comp} 分量峰值 {mx['peak']:.2f} {'μm/s' if params and params.unit != 'counts' else 'counts'}。"
                          "未审核之前只称为候选，不是已经确认的天然地震。")
         else:

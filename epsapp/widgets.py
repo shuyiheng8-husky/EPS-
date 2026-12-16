@@ -1393,7 +1393,9 @@ def fit_plot(plot_item, force=False):
             y1 = max(y1, float(ghi))
     if full_x and time_axis:
         for it in plot_item.items:
-            if isinstance(it, pg.InfiniteLine) and abs(float(it.angle)) % 180 < 1:
+            # 水平参考线参与纵轴范围；竖直 P/S 拾取线的值是时间（秒），
+            # 绝不能混入振幅、STA/LTA 或概率的纵轴。
+            if isinstance(it, pg.InfiniteLine) and abs(float(it.angle)) < 1 and it.isVisible():
                 try:
                     val = float(it.value())
                 except Exception:

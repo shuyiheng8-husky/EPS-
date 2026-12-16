@@ -2,10 +2,14 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.cache/
 
 # Build outputs
 build/
+build-ml/
 dist/
+dist-ml/
+work/
 *.spec-tmp
 *.toc
 *.pkg

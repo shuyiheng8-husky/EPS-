@@ -131,6 +131,7 @@ class Sidebar(QtWidgets.QScrollArea):
         hint.setWordWrap(True)
         pv.addWidget(hint)
 
+        self.response_path = ""
         self.instrument.currentIndexChanged.connect(self._sync_sens)
         self.ftype.currentIndexChanged.connect(self._sync_freq)
         self._sync_freq()
@@ -151,7 +152,8 @@ class Sidebar(QtWidgets.QScrollArea):
             unit=self.unit.currentData(), instrument=self.instrument.currentText(),
             sensitivity=self.sensitivity.value(), detrend=self.detrend.isChecked(),
             ftype=self.ftype.currentData(), fmin=self.fmin.value(), fmax=self.fmax.value(),
-            order=self.order.value(), zerophase=self.zerophase.isChecked())
+            order=self.order.value(), zerophase=self.zerophase.isChecked(),
+            response_path=self.response_path)
         return p
 
     def set_files(self, files):

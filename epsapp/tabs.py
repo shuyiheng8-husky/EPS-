@@ -5,7 +5,7 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from . import core
+from . import core, ml_pick, review
 from .widgets import (COLORS, FG, Card, CmapControl, DockHost, Task, add_title,
                       attach_colorbar, cmap_qcolor, combo, dspin, fill_table, fit_plot, fmt_rel,
                       frame_linked_time, make_dock, stick_fit,
@@ -97,12 +97,16 @@ class WaveTab(QtWidgets.QWidget):
         self.btn_zoom = _btn("放大选区", "先在波形上拖拽框选，再点此按钮")
         self.btn_events = QtWidgets.QCheckBox("显示事件标记")
         self.btn_events.setChecked(True)
+        self.btn_quality = QtWidgets.QCheckBox("显示质量区段")
+        self.btn_quality.setChecked(True)
+        self.btn_quality.setToolTip("质量区段来自“数据处理 → 异常与质量”，与事件候选使用独立图层")
         self.btn_pick = QtWidgets.QCheckBox("点击拾取")
         self.btn_pick.setToolTip("勾选后，在波形上单击添加一个到时。震相类型在科研页的震相里选择。")
         self.info = QtWidgets.QLabel("")
         self.info.setObjectName("hint")
         self.cmap = CmapControl(("Z", "N", "E"), by_value=False, by_value_text="按数值着色")
-        _toolbar(v, list(self.chk.values()) + [self.norm, self.btn_events, self.btn_pick, self.btn_zoom, self.btn_reset])
+        _toolbar(v, list(self.chk.values()) + [self.norm, self.btn_events, self.btn_quality,
+                                               self.btn_pick, self.btn_zoom, self.btn_reset])
         _toolbar(v, [self.cmap, self.info])
 
         self.host = DockHost()
@@ -139,6 +143,8 @@ class WaveTab(QtWidgets.QWidget):
                                                 slot=lambda ev, plot=p: self._mouse(ev, plot)))
             p.scene().sigMouseClicked.connect(lambda ev, plot=p: self._click_pick(ev, plot))
         self.event_items = []
+        self.quality_items = []
+        self.quality_rows = []
         self.ds = self.proc = None
         self.btn_reset.clicked.connect(self._reset)
         self.btn_zoom.clicked.connect(self._zoom_sel)
@@ -146,6 +152,7 @@ class WaveTab(QtWidgets.QWidget):
             w.stateChanged.connect(self._vis)
         self.norm.stateChanged.connect(lambda: self.refresh(self.ds, self.proc, self.events))
         self.btn_events.stateChanged.connect(lambda: self.refresh(self.ds, self.proc, self.events))
+        self.btn_quality.stateChanged.connect(self._mark_quality)
         self.cmap.changed.connect(self._recolor)
         self.events = None
         self.full_res = False
@@ -360,6 +367,7 @@ class WaveTab(QtWidgets.QWidget):
             self.bars[c].blockSignals(False)
         self._sync_checks()
         self._mark_events()
+        self._mark_quality()
         series = [self._full[c] for c in core.COMPONENTS]
         self._series = series
         if refit:
@@ -430,9 +438,56 @@ class WaveTab(QtWidgets.QWidget):
             self.event_items.append(r)
             for p in self.plots:
                 p.addItem(r)
+        for pick in self.events.get("picks", [])[:600]:
+            phase = pick.get("phase", "?")
+            color = "#1F78C8" if phase == "P" else "#D06A8A"
+            confidence = pick.get("confidence")
+            label = phase if confidence is None or not np.isfinite(confidence) else f"{phase} {confidence:.2f}"
+            line = pg.InfiniteLine(
+                pos=pick["time"], angle=90, movable=False,
+                pen=pg.mkPen(color, width=1.2, style=QtCore.Qt.DashLine),
+                label=label, labelOpts={"color": color, "position": 0.88})
+            line.setZValue(20)
+            self.event_items.append(line)
+            for p in self.plots:
+                p.addItem(line)
         for p in self.plots:
             for it in self.event_items:
-                it.setZValue(-10)
+                if isinstance(it, pg.LinearRegionItem):
+                    it.setZValue(-10)
+
+    def set_quality(self, rows):
+        self.quality_rows = list(rows or [])
+        if self.ds is not None:
+            self._mark_quality()
+
+    def _mark_quality(self):
+        for item in self.quality_items:
+            for plot in self.plots:
+                try:
+                    plot.removeItem(item)
+                except Exception:
+                    pass
+        self.quality_items = []
+        if not self.btn_quality.isChecked():
+            return
+        colors = {
+            "gap": (208, 80, 105, 55), "flat": (201, 150, 46, 48),
+            "spike": (230, 120, 55, 58), "clip": (200, 45, 65, 70),
+            "step": (125, 90, 190, 50),
+        }
+        for row in self.quality_rows[:500]:
+            begin = float(row["t0"])
+            end = begin + max(float(row.get("seconds", 0.0)), 1.0 / self.ds.sps)
+            region = _region(begin, end, colors.get(row.get("code"), (90, 184, 230, 42)))
+            region.setToolTip(f"{row.get('kind', '质量候选')} · {row.get('comp', '')} · {begin:.3f} s")
+            self.quality_items.append(region)
+            # 分量异常只画在对应图，时间／三分量共同异常才画到全部图。
+            targets = self.plots
+            if row.get("comp") in core.COMPONENTS:
+                targets = [self.plots[core.COMPONENTS.index(row["comp"])]]
+            for plot in targets:
+                plot.addItem(region)
 
 
 # ============================================================================
@@ -739,11 +794,13 @@ class SpecgramTab(QtWidgets.QWidget):
 # ============================================================================
 class EventTab(QtWidgets.QWidget):
     jump = QtCore.pyqtSignal(float)
+    result_ready = QtCore.pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
         v = QtWidgets.QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
+        self.method = combo([("STA/LTA", "sta"), ("机器学习拾取（SeisBench）", "ml")])
         self.comp = combo([("垂直向 Z", "Z"), ("北南向 N", "N"), ("东西向 E", "E")])
         self.fmin = dspin(1.0, 0.01, 100, step=0.5, dec=2, suffix="Hz")
         self.fmax = dspin(20.0, 0.1, 1000, step=1, dec=1, suffix="Hz")
@@ -752,19 +809,33 @@ class EventTab(QtWidgets.QWidget):
         self.on = dspin(3.5, 1.1, 100, step=0.5, dec=1, tip="触发阈值：比值超过它判定事件开始")
         self.off = dspin(1.5, 1.0, 50, step=0.1, dec=1, tip="结束阈值：比值回落到它以下判定事件结束，需小于触发阈值")
         self.mindur = dspin(1.0, 0, 600, step=0.5, dec=1, suffix="s")
+        self.ml_model = combo([("EQTransformer", "EQTransformer"), ("PhaseNet", "PhaseNet")],
+                              "EQTransformer 输出事件区间和 P/S 到时；PhaseNet 输出 P/S 到时。两者都使用 INSTANCE 预训练权重。")
+        self.p_thr = dspin(0.10, 0.01, 0.99, step=0.05, dec=2, tip="P 到时概率峰的保留阈值")
+        self.s_thr = dspin(0.10, 0.01, 0.99, step=0.05, dec=2, tip="S 到时概率峰的保留阈值")
+        self.det_thr = dspin(0.30, 0.01, 0.99, step=0.05, dec=2, tip="EQTransformer 事件概率阈值；PhaseNet 不输出事件区间")
         self.btn = _btn("检测事件")
         self.btn.setObjectName("primary")
-        _toolbar(v, [QtWidgets.QLabel("分量"), self.comp, QtWidgets.QLabel("频带"), self.fmin,
-                     QtWidgets.QLabel("~"), self.fmax])
-        _toolbar(v, [QtWidgets.QLabel("STA"), self.sta, QtWidgets.QLabel("LTA"), self.lta,
-                     QtWidgets.QLabel("触发"), self.on, QtWidgets.QLabel("结束"), self.off,
-                     QtWidgets.QLabel("最短时长"), self.mindur, self.btn])
+        _toolbar(v, [QtWidgets.QLabel("方法"), self.method, QtWidgets.QLabel("分量"), self.comp,
+                     QtWidgets.QLabel("频带"), self.fmin, QtWidgets.QLabel("~"), self.fmax, self.btn])
+        self.sta_bar = _toolbar(v, [QtWidgets.QLabel("STA"), self.sta, QtWidgets.QLabel("LTA"), self.lta,
+                                    QtWidgets.QLabel("触发"), self.on, QtWidgets.QLabel("结束"), self.off,
+                                    QtWidgets.QLabel("最短时长"), self.mindur])
+        self.ml_bar = _toolbar(v, [QtWidgets.QLabel("模型"), self.ml_model,
+                                   QtWidgets.QLabel("P 阈值"), self.p_thr, QtWidgets.QLabel("S 阈值"), self.s_thr,
+                                   QtWidgets.QLabel("事件阈值"), self.det_thr])
+        self.ml_bar.setVisible(False)
         self.gl = pg.GraphicsLayoutWidget()
-        self.gl.setMaximumHeight(260)
+        self.gl.setMaximumHeight(280)
         v.addWidget(self.gl)
         self.p_cft = time_plot(self.gl, 0, ylabel="STA/LTA")
         add_title(self.p_cft, "特征函数（短时平均 / 长时平均）")
         self.cft_curve = self.p_cft.plot(pen=pg.mkPen("#3D9AE3", width=1.2))
+        self.prob_curves = {
+            "P": self.p_cft.plot(pen=pg.mkPen("#1F78C8", width=1.2), name="P"),
+            "S": self.p_cft.plot(pen=pg.mkPen("#D06A8A", width=1.2), name="S"),
+            "Detection": self.p_cft.plot(pen=pg.mkPen("#2AA198", width=1.2), name="Detection"),
+        }
         self.line_on = pg.InfiniteLine(angle=0, pen=pg.mkPen(C_BAD, width=1, style=QtCore.Qt.DashLine), movable=False)
         self.line_off = pg.InfiniteLine(angle=0, pen=pg.mkPen(C_WARN, width=1, style=QtCore.Qt.DashLine), movable=False)
         self.p_cft.addItem(self.line_on)
@@ -772,13 +843,31 @@ class EventTab(QtWidgets.QWidget):
         self.table = make_table(["#", "开始", "结束", "时长 (s)", "峰值", "水平峰值", "零交叉 (Hz)", "频谱主频 (Hz)", "最大比值"])
         self.table.cellDoubleClicked.connect(self._dbl)
         v.addWidget(self.table, 1)
+        self.btn_accept = _btn("接受选中")
+        self.btn_reject = _btn("拒绝选中")
+        self.btn_edit_pick = _btn("修改 P/S 到时…")
+        self.btn_delete = _btn("删除选中")
+        self.btn_review_save = _btn("保存复核 JSON…")
+        self.review_bar = _toolbar(v, [self.btn_accept, self.btn_reject, self.btn_edit_pick,
+                                       self.btn_delete, self.btn_review_save])
         self.note = QtWidgets.QLabel("  双击表格行可在波形页定位该事件。红色虚线为触发阈值，橙色为结束阈值。")
         self.note.setObjectName("hint")
+        self.note.setWordWrap(True)
         v.addWidget(self.note)
         self.btn.clicked.connect(self.run)
+        self.method.currentIndexChanged.connect(self._method_changed)
+        self.ml_model.currentIndexChanged.connect(self._model_changed)
         self.ds = self.params = None
         self.result = None
         self.unit = "vel"
+        self._jump_times = []
+        self._entries = []
+        self.pick_items = []
+        self.btn_accept.clicked.connect(lambda: self._set_review_status("accepted"))
+        self.btn_reject.clicked.connect(lambda: self._set_review_status("rejected"))
+        self.btn_delete.clicked.connect(self._delete_selected)
+        self.btn_edit_pick.clicked.connect(self._edit_selected_pick)
+        self.btn_review_save.clicked.connect(self._save_review)
         self.p_cft._fit_full_x = True
 
     def showEvent(self, event):
@@ -790,14 +879,43 @@ class EventTab(QtWidgets.QWidget):
         self._req = getattr(self, "_req", 0) + 1
         self.ds, self.params = ds, params
 
+    def _method_changed(self):
+        is_ml = self.method.currentData() == "ml"
+        self.sta_bar.setVisible(not is_ml)
+        self.ml_bar.setVisible(is_ml)
+        self.comp.setEnabled(not is_ml)
+        self.fmin.setEnabled(not is_ml)
+        self.fmax.setEnabled(not is_ml)
+        self._model_changed(clear=False)
+        self.clear_result()
+
+    def _model_changed(self, _index=0, clear=True):
+        self.det_thr.setEnabled(self.ml_model.currentData() == "EQTransformer")
+        if clear and getattr(self, "result", None) is not None:
+            self.clear_result()
+
+    def _busy(self, on, text="检测事件"):
+        if not on and self.method.currentData() == "ml":
+            text = "开始拾取"
+        self.btn.setEnabled(not on)
+        self.btn.setText("拾取中…" if on and self.method.currentData() == "ml" else
+                         "检测中…" if on else text)
+        self.method.setEnabled(not on)
+        self.ml_model.setEnabled(not on)
+
     def run(self):
         if not self.ds:
             return
+        if self.method.currentData() == "ml":
+            self._run_ml()
+        else:
+            self._run_sta()
+
+    def _run_sta(self):
         if self.on.value() <= self.off.value():
             QtWidgets.QMessageBox.information(self, "参数有误", "触发阈值必须大于结束阈值。")
             return
-        self.btn.setEnabled(False)
-        self.btn.setText("检测中…")
+        self._busy(True)
         kw = dict(fmin=self.fmin.value(), fmax=self.fmax.value(), sta=self.sta.value(), lta=self.lta.value(),
                   thr_on=self.on.value(), thr_off=self.off.value(), min_dur=self.mindur.value(),
                   comp=self.comp.currentData())
@@ -805,29 +923,93 @@ class EventTab(QtWidgets.QWidget):
         ds, params = self.ds, self.params
         req = getattr(self, "_req", 0)
         t = Task(lambda: core.detect_events(ds, params, start_index=i0, end_index=i1, **kw))
+        self._start(t, req)
+
+    def _run_ml(self):
+        self._busy(True)
+        i0, i1 = core.focus_range(self.ds)
+        ds, params = self.ds, self.params
+        req = getattr(self, "_req", 0)
+        name = self.ml_model.currentData()
+        thresholds = (self.p_thr.value(), self.s_thr.value(), self.det_thr.value())
+        t = None
+
+        def job():
+            return ml_pick.detect_events(
+                ds, params, model_name=name, weights=ml_pick.MODELS[name]["weights"],
+                p_threshold=thresholds[0], s_threshold=thresholds[1],
+                detection_threshold=thresholds[2], start_index=i0, end_index=i1,
+                progress=t.sig.progress.emit)
+
+        t = Task(job)
+        self._start(t, req)
+
+    def _start(self, t, req):
         t.sig.done.connect(lambda r, req=req: self._done(r) if req == getattr(self, "_req", 0) else None)
         t.sig.fail.connect(lambda m, req=req: self._fail(m) if req == getattr(self, "_req", 0) else None)
         self._task = t
         QtCore.QThreadPool.globalInstance().start(t)
 
     def _fail(self, m):
-        self.btn.setEnabled(True)
-        self.btn.setText("检测事件")
-        QtWidgets.QMessageBox.warning(self, "事件检测失败", m)
+        self._busy(False)
+        QtWidgets.QMessageBox.warning(self, "事件检测 / 拾取失败", m)
+
+    def _prepare_review(self, res):
+        """首次显示时建立稳定 ID、审核状态和原值；后续重绘不覆盖人工历史。"""
+        for kind, key in (("E", "events"), ("P", "picks")):
+            for index, item in enumerate(res.get(key, []) or [], 1):
+                item.setdefault("id", f"{kind}{index:04d}")
+                item.setdefault("status", "candidate")
+                item.setdefault("history", [])
+                if key == "picks":
+                    item.setdefault("original_time", item.get("time"))
+                else:
+                    item.setdefault("original_on", item.get("on"))
+                    item.setdefault("original_off", item.get("off"))
+                    item.setdefault("original_peak_t", item.get("peak_t"))
 
     def _done(self, res):
-        self.btn.setEnabled(True)
-        self.btn.setText("检测事件")
+        self._busy(False)
+        self._prepare_review(res)
         self.result = res
+        if res.get("kind") == "ml":
+            self._done_ml(res)
+        else:
+            self._done_sta(res)
+        self.p_cft._fit_full_x = True
+        self.p_cft._user_navigated = False
+        self.p_cft._fit_size = None
+        fit_plot(self.p_cft, force=True)
+        self.result_ready.emit(res)
+
+    def _clear_plot(self):
+        self.cft_curve.setData([], [])
+        for curve in self.prob_curves.values():
+            curve.setData([], [])
+        for item in self.pick_items:
+            self.p_cft.removeItem(item)
+        self.pick_items = []
+
+    def _done_sta(self, res):
+        self._clear_plot()
+        self.p_cft.setLabel("left", "STA/LTA")
+        add_title(self.p_cft, "特征函数（短时平均 / 长时平均）")
+        self.table.setColumnCount(10)
+        self.table.setHorizontalHeaderLabels(
+            ["#", "开始", "结束", "时长 (s)", "峰值", "水平峰值", "零交叉 (Hz)", "频谱主频 (Hz)", "最大比值", "审核"])
         t = res["cft_t"] if res.get("cft_t") is not None else np.arange(len(res["cft"])) / self.ds.sps
         self.cft_curve.setData(*_decim(t, res["cft"], max_pts=24000))
         self.cft_curve.setClipToView(True)
         self.cft_curve.setDownsampling(auto=True, method="peak")
         self.cft_curve.opts["antialias"] = False
+        self.line_on.setVisible(True)
+        self.line_off.setVisible(True)
         self.line_on.setPos(self.on.value())
         self.line_off.setPos(self.off.value())
         u = res["events"][0].get("unit_name") if res["events"] else core.UNITS[self.params.unit][1]
         rows = []
+        self._jump_times = []
+        self._entries = []
         for i, e in enumerate(res["events"], 1):
             ph = e.get("peak_h")
             ph_txt = "不可用" if ph is None or not np.isfinite(ph) else f"{ph:.3g} {e.get('unit_name') or u}"
@@ -837,26 +1019,185 @@ class EventTab(QtWidgets.QWidget):
             rows.append([i, fmt_rel(e["on"]), fmt_rel(e["off"]), f"{e['duration']:.2f}",
                          f"{comp} {e['peak']:.3g} {e.get('unit_name') or u}", ph_txt,
                          f"{e['fdom']:.2f}", fft_txt,
-                         "不可用" if not np.isfinite(e.get("ratio", np.nan)) else f"{e['ratio']:.2f}"])
+                         "不可用" if not np.isfinite(e.get("ratio", np.nan)) else f"{e['ratio']:.2f}",
+                         self._status_text(e.get("status"))])
+            self._jump_times.append(e["peak_t"])
+            self._entries.append(("events", i - 1))
         fill_table(self.table, rows)
         extra = "结果已到 10 万条上限，后面的候选没有写入。" if res.get("truncated") else ""
         self.note.setText(
             f"  检测到 {len(res['events'])} 个候选，只来自当前分析范围。零交叉和频谱主频是两列，峰值前的字母是实际检测分量。未审核前不是天然地震。{extra}"
         )
-        self.p_cft._fit_full_x = True
-        self.p_cft._user_navigated = False
-        self.p_cft._fit_size = None
-        fit_plot(self.p_cft, force=True)
+
+    def _probability_xy(self, res, phase):
+        series = res.get("probabilities", {}).get(phase, [])
+        if not series:
+            return np.array([]), np.array([])
+        cap = max(1200, 24000 // len(series))
+        xs, ys = [], []
+        for t, y in series:
+            t, y = np.asarray(t, dtype=float), np.asarray(y, dtype=float)
+            good = np.isfinite(t) & np.isfinite(y)
+            t, y = t[good], y[good]
+            if len(t) < 2:
+                continue
+            t, y = _decim(t, y, max_pts=cap)
+            xs.extend((t, np.array([np.nan])))
+            ys.extend((y, np.array([np.nan])))
+        if not xs:
+            return np.array([]), np.array([])
+        return np.concatenate(xs), np.concatenate(ys)
+
+    def _done_ml(self, res):
+        self._clear_plot()
+        self.p_cft.setLabel("left", "概率")
+        curve_title = "P / S / 事件概率" if res["model"] == "EQTransformer" else "P / S 概率（无事件区间输出）"
+        add_title(self.p_cft, f"{res['model']} · {curve_title}（INSTANCE 权重）")
+        self.table.setColumnCount(9)
+        self.table.setHorizontalHeaderLabels(
+            ["#", "类型", "开始 / 到时", "结束", "时长 (s)", "置信度", "模型", "权重", "审核"])
+        for phase, curve in self.prob_curves.items():
+            curve.setData(*self._probability_xy(res, phase))
+            curve.setClipToView(True)
+            curve.setDownsampling(auto=False)
+            curve.opts["antialias"] = False
+        self.line_off.setVisible(False)
+        self.line_on.setVisible(res["model"] == "EQTransformer")
+        self.line_on.setPos(res["thresholds"]["detection"] or 0.3)
+        entries = [(e["on"], "事件", e, ("events", i)) for i, e in enumerate(res["events"])]
+        entries += [(p["time"], p["phase"], p, ("picks", i)) for i, p in enumerate(res["picks"])]
+        entries.sort(key=lambda item: (item[0], item[1]))
+        rows, self._jump_times, self._entries = [], [], []
+        for i, (_t, kind, item, entry) in enumerate(entries, 1):
+            confidence = item.get("confidence")
+            conf_txt = "—" if confidence is None or not np.isfinite(confidence) else f"{confidence:.3f}"
+            if kind == "事件":
+                start, end, duration = fmt_rel(item["on"]), fmt_rel(item["off"]), f"{item['duration']:.2f}"
+                jump_t = item["peak_t"]
+            else:
+                start, end, duration = fmt_rel(item["time"]), "—", "—"
+                jump_t = item["time"]
+            rows.append([i, kind, start, end, duration, conf_txt, res["model"], res["weights"],
+                         self._status_text(item.get("status"))])
+            self._jump_times.append(jump_t)
+            self._entries.append(entry)
+            if kind in ("P", "S") and len(self.pick_items) < 600:
+                color = "#1F78C8" if kind == "P" else "#D06A8A"
+                line = pg.InfiniteLine(pos=jump_t, angle=90, movable=False,
+                                       pen=pg.mkPen(color, width=1, style=QtCore.Qt.DashLine),
+                                       label=kind, labelOpts={"color": color, "position": 0.9})
+                self.p_cft.addItem(line)
+                self.pick_items.append(line)
+        fill_table(self.table, rows)
+        npick = sum(p["phase"] == "P" for p in res["picks"])
+        ns = sum(p["phase"] == "S" for p in res["picks"])
+        skipped = res.get("skipped_segments", 0)
+        skip_txt = f"，跳过 {skipped} 个过短连续段" if skipped else ""
+        self.note.setText(
+            f"  {res['model']}：{len(res['events'])} 个事件候选，P {npick} 个、S {ns} 个；"
+            f"处理 {res['processed_segments']} 个完整三分量连续段{skip_txt}。"
+            "蓝/红/绿线分别为 P/S/事件概率，竖虚线为到时。首次使用需下载权重；结果仍需人工审核。"
+        )
+
+    @staticmethod
+    def _status_text(status):
+        return {"candidate": "候选", "accepted": "已接受", "rejected": "已拒绝"}.get(status, status or "候选")
+
+    def _selected_entries(self):
+        if not self.result:
+            return []
+        rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        return [self._entries[row] for row in rows if 0 <= row < len(self._entries)]
+
+    def _history(self, item, action, **extra):
+        entry = {"action": action, "at_utc": QtCore.QDateTime.currentDateTimeUtc().toString(QtCore.Qt.ISODate)}
+        entry.update(extra)
+        item.setdefault("history", []).append(entry)
+
+    def _refresh_review(self):
+        if not self.result:
+            return
+        if self.result.get("kind") == "ml":
+            self._done_ml(self.result)
+        else:
+            self._done_sta(self.result)
+        self.result_ready.emit(self.result)
+
+    def _set_review_status(self, status):
+        entries = self._selected_entries()
+        if not entries:
+            QtWidgets.QMessageBox.information(self, "人工复核", "请先选择一行或多行结果。")
+            return
+        for key, index in entries:
+            item = self.result[key][index]
+            old = item.get("status", "candidate")
+            item["status"] = status
+            self._history(item, "status", previous=old, status=status)
+        self._refresh_review()
+
+    def _delete_selected(self):
+        entries = self._selected_entries()
+        if not entries:
+            QtWidgets.QMessageBox.information(self, "人工复核", "请先选择要删除的候选。")
+            return
+        # 分别倒序删除，避免索引在列表变化后错位。原文件和其他台站结果不受影响。
+        for key in {key for key, _index in entries}:
+            indices = sorted((index for k, index in entries if k == key), reverse=True)
+            for index in indices:
+                self.result[key].pop(index)
+        self._refresh_review()
+
+    def _edit_selected_pick(self):
+        entries = [entry for entry in self._selected_entries() if entry[0] == "picks"]
+        if len(entries) != 1:
+            QtWidgets.QMessageBox.information(self, "修改到时", "请选择且只选择一条 P/S 到时。事件区间请通过接受或拒绝处理。")
+            return
+        key, index = entries[0]
+        item = self.result[key][index]
+        value, ok = QtWidgets.QInputDialog.getDouble(
+            self, "修改到时", "相对当前记录起点的秒数：", float(item["time"]), 0.0,
+            float(self.ds.duration) if self.ds else 1e12, 6)
+        if not ok or float(value) == float(item["time"]):
+            return
+        old = float(item["time"])
+        item.setdefault("original_time", old)
+        item["time"] = float(value)
+        item["peak_t"] = float(value)
+        item["review_edited"] = True
+        self._history(item, "move", previous_time=old, time=float(value))
+        self._refresh_review()
+
+    def _save_review(self):
+        if not self.result:
+            QtWidgets.QMessageBox.information(self, "复核保存", "当前没有检测结果。")
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存人工复核", "event_review.json", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            review.save_review(path, self.result, self.ds)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "复核保存", str(exc))
+            return
+        self.note.setText(f"复核结果已保存：{path}。概率曲线未重复写入，原始到时和修改历史已保留。")
 
     def clear_result(self):
+        self._busy(False)
         self.result = None
+        self._jump_times = []
+        self._entries = []
         fill_table(self.table, [])
-        self.cft_curve.setData([], [])
-        self.note.setText("  分析范围或台站已更换。请重新检测。原先的候选不会留在报告里。")
+        self._clear_plot()
+        self.line_on.setVisible(False)
+        self.line_off.setVisible(False)
+        if self.method.currentData() == "ml":
+            self.note.setText("  机器学习使用 Z/N/E 三分量与 INSTANCE 预训练权重。首次运行需联网；缺口不会填零参与推理。")
+        else:
+            self.note.setText("  分析范围或台站已更换。请重新检测。原先的候选不会留在报告里。")
 
     def _dbl(self, row, col):
-        if self.result and row < len(self.result["events"]):
-            self.jump.emit(self.result["events"][row]["peak_t"])
+        if self.result and 0 <= row < len(self._jump_times):
+            self.jump.emit(self._jump_times[row])
 
 
 # ============================================================================

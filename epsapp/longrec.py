@@ -639,10 +639,12 @@ def _prepare_trend(x, detrend):
     return 0.0, total / max(count, 1), len(x)
 
 
-def map_chunks(x, sps, params, scale, block=None, overlap=None, dest=None):
+def map_chunks(x, sps, params, scale, block=None, overlap=None, dest=None, ds=None, comp=None, start=None):
     """分段去响应并滤波，写出 float32 内存映射和峰谷包络。"""
     from . import archive, core
     n = len(x)
+    if start is None and ds is not None:
+        start = ds.start
     block = int(block or (1 << 22))
     overlap = int(overlap or max(int(180 * sps), block // 8))
     c0, c1, ntot = _prepare_trend(x, params.detrend)
@@ -670,7 +672,8 @@ def map_chunks(x, sps, params, scale, block=None, overlap=None, dest=None):
         if np.isfinite(raw).all():
             seg = _trend_slice(x, a, b, c0, c1, ntot, params.detrend)
             core.clear_physical_cache()
-            y = core.to_physical(seg, sps, local)
+            y = core.to_physical(seg, sps, local, ds=ds, comp=comp,
+                                 start=None if start is None else start + a / float(sps))
             y = core.apply_filter(y, sps, params.ftype, params.fmin, params.fmax, params.order, params.zerophase)
             y = np.asarray(y * scale, dtype=np.float32)
         else:
@@ -680,7 +683,8 @@ def map_chunks(x, sps, params, scale, block=None, overlap=None, dest=None):
                     continue
                 core.clear_physical_cache()
                 try:
-                    piece = core.to_physical(raw[ra:rb], sps, params)
+                    piece = core.to_physical(raw[ra:rb], sps, params, ds=ds, comp=comp,
+                                             start=None if start is None else start + (a + ra) / float(sps))
                     piece = core.apply_filter(piece, sps, params.ftype, params.fmin, params.fmax, params.order, params.zerophase)
                 except ValueError as exc:
                     if "太短" not in str(exc):
@@ -754,7 +758,8 @@ def process(ds, params):
     for c in core.COMPONENTS:
         archive.report(f"正在处理 {c} 分量…")
         series, _path = map_chunks(
-            ds.data[c], ds.sps, params, scale, dest=os.path.join(folder, f"{c}.dat"))
+            ds.data[c], ds.sps, params, scale, dest=os.path.join(folder, f"{c}.dat"),
+            ds=ds, comp=c)
         out[c] = series
     archive.finish_result(ds, params, out)
     return out
@@ -849,7 +854,8 @@ def quality(ds, params):
                         continue
                     core.clear_physical_cache()
                     try:
-                        y = core.to_physical(wide[ra:rb], ds.sps, params, unit=local_unit)
+                        y = core.to_physical(wide[ra:rb], ds.sps, params, unit=local_unit,
+                                             ds=ds, comp=c, start=ds.start + (a + ra) / float(ds.sps))
                         y = core.apply_filter(y, ds.sps, "bandpass", 0.5, min(40, ds.sps * 0.45))
                     except ValueError as exc:
                         if "太短" not in str(exc):
@@ -882,7 +888,8 @@ def quality(ds, params):
             seg = _trend_slice(raw, a, b, c0, c1, ntot, params.detrend)
             core.clear_physical_cache()
             try:
-                y = core.to_physical(seg, ds.sps, local, unit=local_unit)
+                y = core.to_physical(seg, ds.sps, local, unit=local_unit,
+                                     ds=ds, comp=c, start=ds.start + a / float(ds.sps))
                 y = core.apply_filter(y, ds.sps, "bandpass", 0.5, min(40, ds.sps * 0.45))
             except ValueError as exc:
                 if "太短" not in str(exc):
@@ -960,18 +967,19 @@ def spectra(ds, params, i0, i1, seg_seconds):
                 for ra, rb in core._finite_runs(seg):
                     if rb - ra < nper:
                         continue
-                    pieces.append(seg[ra:rb])
+                    pieces.append((seg[ra:rb], pos + ra))
                 if not pieces:
                     pos = end
                     continue
             else:
-                pieces = [seg]
-            for seg in pieces:
+                pieces = [(seg, pos)]
+            for seg, piece_start in pieces:
                 if params.unit == "counts":
                     x = core.signal.detrend(seg)
                     f, p = core.psd_welch(x, ds.sps, seg_seconds)
                 else:
-                    v = core.to_physical(seg, ds.sps, params, unit="vel")
+                    v = core.to_physical(seg, ds.sps, params, unit="vel", ds=ds, comp=c,
+                                         start=ds.start + piece_start / float(ds.sps))
                     core.clear_physical_cache()
                     f, p = core.psd_welch(v, ds.sps, seg_seconds)
                 segs = 1 + max(0, (len(seg) - nper) // hop)
@@ -1177,7 +1185,8 @@ def events(ds, params, fmin, fmax, sta, lta, thr_on, thr_off, min_dur, comp, sta
         if np.isfinite(raw).all():
             seg = _trend_slice(view, a, b, c0, c1, ntot, params.detrend)
             core.clear_physical_cache()
-            y = core.to_physical(seg, sps, local, unit=unit)
+            y = core.to_physical(seg, sps, local, unit=unit, ds=ds, comp=comp,
+                                 start=ds.start + (base + a) / float(sps))
             y = core.apply_filter(y, sps, "bandpass", fmin, fmax)
         else:
             y = np.full(b - a, np.nan, np.float64)
@@ -1185,7 +1194,8 @@ def events(ds, params, fmin, fmax, sta, lta, thr_on, thr_off, min_dur, comp, sta
                 if rb - ra < 8:
                     continue
                 core.clear_physical_cache()
-                piece = core.to_physical(raw[ra:rb], sps, params, unit=unit)
+                piece = core.to_physical(raw[ra:rb], sps, params, unit=unit, ds=ds, comp=comp,
+                                         start=ds.start + (base + a + ra) / float(sps))
                 piece = core.apply_filter(piece, sps, "bandpass", fmin, fmax)
                 y[ra:rb] = piece
         part = np.ascontiguousarray(y[pos - a:end - a], dtype=np.float64)
@@ -1250,7 +1260,8 @@ def _event_slice(ds, params, local, comp, a, b, fmin, fmax, unit):
             return np.full(hi - lo, np.nan, dtype=np.float64)
         core.clear_physical_cache()
         try:
-            y = core.to_physical(seg, sps, params, unit=unit)
+            y = core.to_physical(seg, sps, params, unit=unit, ds=ds, comp=c,
+                                 start=ds.start + lo / float(sps))
             y = core.apply_filter(y, sps, "bandpass", fmin, fmax)
         except ValueError:
             return np.full(hi - lo, np.nan, dtype=np.float64)

@@ -154,7 +154,8 @@ class PrePage(_Base):
                 raise ValueError("当前分析范围超过 1 小时。请先把范围收到要处理的连续段，不会再从记录开头固定取 60 秒。")
             raw = np.asarray(self.ds.data["Z"][i0:i1], dtype=float)
             if self.params and self.params.unit != "counts":
-                vel = core.to_physical(raw, self.ds.sps, self.params, unit="vel")
+                vel = core.to_physical(raw, self.ds.sps, self.params, unit="vel", ds=self.ds, comp="Z",
+                                       start=self.ds.start + i0 / float(self.ds.sps))
                 core.clear_physical_cache()
             else:
                 vel = raw
@@ -247,6 +248,11 @@ class PpsdPage(_Base):
     def _fail(self, m):
         self.btn.setEnabled(True)
         QtWidgets.QMessageBox.warning(self, "PPSD", m)
+
+    def set_inventory_path(self, path):
+        """由统一响应管理同步；只接受完整 Inventory，不接收 SAC PZ。"""
+        self.inventory_path = path or ""
+        self.note.setText(f"响应文件：{path}" if path else "没有 StationXML，不能运行 ObsPy PPSD，也不能和 Peterson 模型比较。请先选择响应文件。")
 
     def _inv(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "StationXML", "", "StationXML (*.xml)")
